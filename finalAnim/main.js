@@ -234,8 +234,22 @@ const FACE_CHANNEL_GAIN = {
 const AVATAR_FACE_GAIN = {
   male: { mouthUpperUpLeft: 1.35, mouthUpperUpRight: 1.35, mouthPucker: 0.88, mouthFunnel: 0.88 },
   female: {
-    jawOpen: 0.7, mouthClose: 0.65, mouthLowerDownLeft: 0.8, mouthLowerDownRight: 0.8,
+    jawOpen: 0.7, mouthLowerDownLeft: 0.8, mouthLowerDownRight: 0.8,
     mouthPucker: 0.72, mouthFunnel: 0.82,
+  },
+};
+// Tongue articulation from Azure viseme IDs (ARKit has only tongueOut).
+// 19 d/t/n, 14 l, 15 s/z, 17 th, 16 sh/ch/j, 20 k/g/ng, 13 r, 6 ee/y.
+const TONGUE_MESH_NAME = { male: "CC_Base_Tongue", female: "Tongue_Mesh" };
+const TONGUE_POSES = {
+  male: {
+    19: { Tongue_Tip_Up: 0.9 }, 14: { Tongue_Tip_Up: 1 }, 15: { Tongue_Tip_Up: 0.55 },
+    17: { V_Tongue_Out: 0.35, Tongue_Tip_Up: 0.2 }, 16: { Tongue_Mid_Up: 0.7 },
+    20: { V_Tongue_Raise: 0.9 }, 13: { V_Tongue_Curl_U: 0.6 }, 6: { Tongue_Mid_Up: 0.35 },
+  },
+  female: {
+    19: { viseme_DD: 1 }, 14: { viseme_nn: 1 }, 15: { viseme_SS: 1 }, 17: { viseme_TH: 1 },
+    16: { viseme_CH: 1 }, 20: { viseme_kk: 1 }, 13: { viseme_RR: 1 }, 6: { viseme_I: 0.6 },
   },
 };
 // Character Creator 4 (male) shape keys for each ARKit channel.
@@ -1387,6 +1401,15 @@ const MOUTH_CLOSE_CHANNEL = FACE_CHANNEL_INDEX.mouthClose;
 // Seconds the mouth leads the decoded audio clock (lip movement slightly before
 // sound reads as natural; lagging reads as dubbed).
 const FACE_ANIMATION_LEAD = 0.035;
+// Azure's neutral frames keep the jaw ~25% open with the lower lip pulled down,
+// so the mouth hung open in pauses and after the last word. Viseme 0 marks
+// silence; the gate closes the mouth there and reopens slightly ahead of speech.
+const FACE_SILENCE_LOOKAHEAD = 0.06;
+let faceSpeechGate = 0;
+// The tongue moves ~20 ms ahead of the sound it shapes.
+const TONGUE_LEAD = 0.02;
+let tongueParts = [];
+let tongueActive = false;
 // CC4 jaw: the Jaw_Open shape key is only a skin corrective, so the jaw bone must
 // rotate too (it carries the lower teeth and tongue). Local +Z opens this rig.
 const CC4_JAW_BONE = "CC_Base_JawRoot";
@@ -1408,10 +1431,13 @@ function detectFaceDriverTargets(model) {
   const rigGain = AVATAR_FACE_GAIN[currentAvatarKey] || {};
   const gainFor = (channel) => FACE_CHANNEL_GAIN[channel] * (rigGain[channel] ?? 1);
   faceJawGain = gainFor("jawOpen");
+  // mouthClose exists to cancel jawOpen (ARKit), so it must scale with the jaw;
+  // a weaker lip seal left the lips parted between words.
+  const closeGain = faceJawGain;
   model.traverse((node) => {
     if (!node.isMesh || !node.morphTargetDictionary || !node.morphTargetInfluences) return;
     for (const channel of Object.keys(FACE_CHANNEL_GAIN)) {
-      const gain = gainFor(channel);
+      const gain = channel === "mouthClose" ? closeGain : gainFor(channel);
       for (const morphName of morphNamesFor(channel)) {
         const index = node.morphTargetDictionary[morphName];
         if (typeof index !== "number") continue;
@@ -1425,9 +1451,25 @@ function detectFaceDriverTargets(model) {
       }
     }
   });
+  tongueParts = [];
+  tongueActive = false;
+  const tongueMesh = model.getObjectByName(TONGUE_MESH_NAME[currentAvatarKey] || "");
+  const tongueNames = new Set(
+    Object.values(TONGUE_POSES[currentAvatarKey] || {}).flatMap((pose) => Object.keys(pose))
+  );
+  if (tongueMesh?.morphTargetDictionary && tongueMesh.morphTargetInfluences) {
+    for (const name of tongueNames) {
+      const index = tongueMesh.morphTargetDictionary[name];
+      if (typeof index !== "number") continue;
+      tongueParts.push({
+        mesh: tongueMesh, index, name, value: 0,
+        baseValue: tongueMesh.morphTargetInfluences[index] ?? 0,
+      });
+    }
+  }
   const channels = new Set(faceDriverParts.map((part) => AZURE_FACE_CHANNELS[part.channel]));
   console.info(
-    `Face driver: ${faceDriverParts.length} morph bindings across ${channels.size}/${Object.keys(FACE_CHANNEL_GAIN).length} channels`
+    `Face driver: ${faceDriverParts.length} morph bindings across ${channels.size}/${Object.keys(FACE_CHANNEL_GAIN).length} channels, tongue shapes ${tongueParts.length}/${tongueNames.size}`
   );
 }
 
@@ -1485,11 +1527,66 @@ function sampleFaceAnimation(time, out) {
   }
 }
 
+function visemeCueValueAt(time) {
+  for (const cue of visemeCues) {
+    const start = Number(cue.start) || 0;
+    const end = Number(cue.end ?? start);
+    if (time >= start && time < end) return Number(cue.value) || 0;
+  }
+  return 0;
+}
+
+function isSpeechCueAt(time) {
+  return visemeCueValueAt(time) !== 0;
+}
+
+function updateTongue(delta, playing, time) {
+  if (!tongueParts.length) return;
+  const pose = playing
+    ? (TONGUE_POSES[currentAvatarKey] || {})[visemeCueValueAt(time + TONGUE_LEAD)] || null
+    : null;
+  let peak = 0;
+  for (const part of tongueParts) {
+    const target = (pose?.[part.name] || 0) * (playing ? faceSpeechGate : 0);
+    const rate = target > part.value ? 28 : 16;
+    part.value += (target - part.value) * (1 - Math.exp(-delta * rate));
+    peak = Math.max(peak, part.value);
+  }
+  if (!playing && peak < 0.002) {
+    if (!tongueActive) return;
+    for (const part of tongueParts) part.value = 0;
+    tongueActive = false;
+  } else {
+    tongueActive = true;
+  }
+  for (const part of tongueParts) {
+    part.mesh.morphTargetInfluences[part.index] = THREE.MathUtils.clamp(part.baseValue + part.value, 0, 1);
+  }
+}
+
+function updateFaceSpeechGate(delta, time) {
+  // No cue timing (older cached replies): leave the animation ungated.
+  const target = !visemeCues.length ||
+    isSpeechCueAt(time) || isSpeechCueAt(time + FACE_SILENCE_LOOKAHEAD) ? 1 : 0;
+  const rate = target > faceSpeechGate ? 30 : 12;
+  faceSpeechGate += (target - faceSpeechGate) * (1 - Math.exp(-delta * rate));
+  return faceSpeechGate;
+}
+
 function updateFaceDriver(delta) {
   if (!faceDriverParts.length) return false;
   const playing = !!faceAnimation && !!currentReplyAudio;
-  if (playing) sampleFaceAnimation(getFaceAnimationTime(), faceTargetWeights);
-  else faceTargetWeights.fill(0);
+  let time = 0;
+  if (playing) {
+    time = getFaceAnimationTime();
+    sampleFaceAnimation(time, faceTargetWeights);
+    const gate = updateFaceSpeechGate(delta, time);
+    for (let c = 0; c < faceTargetWeights.length; c += 1) faceTargetWeights[c] *= gate;
+  } else {
+    faceSpeechGate = 0;
+    faceTargetWeights.fill(0);
+  }
+  updateTongue(delta, playing, time);
 
   // Frames are already smooth at 60 fps; a short filter only removes stepping on
   // high-refresh displays. Release is slower so the mouth settles closed.
@@ -1774,9 +1871,11 @@ function applyAvatarStyling(model) {
           material.roughness = 0.62;
           material.envMapIntensity = 0.12;
         } else if (materialName.includes("tongue")) {
-          material.roughness = 0.9;
-          material.envMapIntensity = 0.05;
-          material.color?.set(0x4f1f26);
+          // Was tinted 0x4f1f26, which rendered the tongue as a black hole once
+          // the jaw opened properly. A light tint keeps the texture, slightly shaded.
+          material.roughness = 0.6;
+          material.envMapIntensity = 0.06;
+          material.color?.set(0xd8b4b4);
         }
       } else if (currentAvatarKey === "female") {
         material.metalness = 0;
@@ -1801,6 +1900,11 @@ function applyAvatarStyling(model) {
         } else if (materialName.includes("eye")) {
           material.roughness = 0.72;
           material.envMapIntensity = 0.08;
+        }
+        if (nodeName === "tonguemesh") {
+          // Avaturn's tongue was mirror-glossy under the studio environment.
+          material.roughness = 0.6;
+          material.envMapIntensity = 0.06;
         }
       }
 

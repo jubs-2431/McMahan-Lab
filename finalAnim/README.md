@@ -78,6 +78,11 @@ the track against the audio clock (output latency compensated, mouth leads by
   `Jaw_Open` shape is only a skin corrective; the bone carries teeth and tongue.
 - Per-rig strength multipliers live in `AVATAR_FACE_GAIN`. Eye channels are
   ignored; blinks, saccades, and gaze stay procedural.
+- Azure's neutral frames leave the jaw ~25% open, so a silence gate (viseme 0
+  cues, 60 ms look-ahead) closes the mouth in pauses and after the last word.
+  `mouthClose` always scales with the jaw so the lips seal.
+- Tongues: ARKit has only `tongueOut`, so tongue poses for d/t/n, l, s, th,
+  sh, k/g, r, and ee come from the viseme cues (`TONGUE_POSES`).
 - Both avatars are framed from the eyes with the same physical shot, and the eyes
   hold contact with the participant while speech-linked head motion plays.
 - The face track is sent to the browser and kept in the in-memory audio cache
