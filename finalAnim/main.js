@@ -1406,8 +1406,11 @@ const FACE_ANIMATION_LEAD = 0.035;
 // silence; the gate closes the mouth there and reopens slightly ahead of speech.
 const FACE_SILENCE_LOOKAHEAD = 0.06;
 let faceSpeechGate = 0;
-// The tongue moves ~20 ms ahead of the sound it shapes.
-const TONGUE_LEAD = 0.02;
+// The tongue moves slightly ahead of the sound it shapes. Viseme cues are only
+// 50-100 ms long, so a plain exponential chase snapped between poses; a
+// critically damped spring (no overshoot) keeps the motion continuous.
+const TONGUE_LEAD = 0.04;
+const TONGUE_SPRING = 24;
 let tongueParts = [];
 let tongueActive = false;
 // CC4 jaw: the Jaw_Open shape key is only a skin corrective, so the jaw bone must
@@ -1462,7 +1465,7 @@ function detectFaceDriverTargets(model) {
       const index = tongueMesh.morphTargetDictionary[name];
       if (typeof index !== "number") continue;
       tongueParts.push({
-        mesh: tongueMesh, index, name, value: 0,
+        mesh: tongueMesh, index, name, value: 0, velocity: 0,
         baseValue: tongueMesh.morphTargetInfluences[index] ?? 0,
       });
     }
@@ -1546,15 +1549,20 @@ function updateTongue(delta, playing, time) {
     ? (TONGUE_POSES[currentAvatarKey] || {})[visemeCueValueAt(time + TONGUE_LEAD)] || null
     : null;
   let peak = 0;
+  const dt = Math.min(delta, 1 / 30);
   for (const part of tongueParts) {
     const target = (pose?.[part.name] || 0) * (playing ? faceSpeechGate : 0);
-    const rate = target > part.value ? 28 : 16;
-    part.value += (target - part.value) * (1 - Math.exp(-delta * rate));
-    peak = Math.max(peak, part.value);
+    const accel = TONGUE_SPRING * TONGUE_SPRING * (target - part.value) - 2 * TONGUE_SPRING * part.velocity;
+    part.velocity += accel * dt;
+    part.value = THREE.MathUtils.clamp(part.value + part.velocity * dt, 0, 1);
+    peak = Math.max(peak, part.value, Math.abs(part.velocity) * 0.05);
   }
   if (!playing && peak < 0.002) {
     if (!tongueActive) return;
-    for (const part of tongueParts) part.value = 0;
+    for (const part of tongueParts) {
+      part.value = 0;
+      part.velocity = 0;
+    }
     tongueActive = false;
   } else {
     tongueActive = true;
