@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from threading import Lock, RLock, BoundedSemaphore
 from typing import Optional, Tuple
+from xml.sax.saxutils import escape as xml_escape
 
 from dotenv import load_dotenv
 from flask import Flask, jsonify, redirect, request, send_from_directory
@@ -287,7 +288,47 @@ def _normalize_deepgram_wav(audio_bytes: bytes) -> bytes:
     return output.getvalue()
 
 
-def _azure_sdk_speak_bytes(text: str, voice_name: str) -> Tuple[bytes, list[dict[str, object]]]:
+FACE_ANIMATION_CHANNELS = 55
+FACE_ANIMATION_SCALE = 1000
+# Characters XML 1.0 forbids; plain-text synthesis tolerated them, SSML does not.
+_XML_INVALID_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
+
+
+def _speech_ssml(text: str, voice_name: str) -> str:
+    """Plain text wrapped in SSML so Azure also streams 60-fps facial blend shapes."""
+    return (
+        '<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" '
+        'xmlns:mstts="http://www.w3.org/2001/mstts" xml:lang="en-US">'
+        f'<voice name="{xml_escape(voice_name, {chr(34): "&quot;"})}">'
+        '<mstts:viseme type="FacialExpression"/>'
+        f"{xml_escape(_XML_INVALID_CHARS.sub(' ', text))}</voice></speak>"
+    )
+
+
+def _collect_face_frames(chunks: list[tuple[int, list]]) -> Optional[dict[str, object]]:
+    """Order Azure animation chunks by frame index into one compact integer track."""
+    frames: list[list[int]] = []
+    for start, blend_shapes in sorted(chunks, key=lambda chunk: chunk[0]):
+        if start > len(frames):
+            # A gap should not happen; hold the previous pose rather than shift timing.
+            filler = frames[-1] if frames else [0] * FACE_ANIMATION_CHANNELS
+            frames.extend([list(filler) for _ in range(start - len(frames))])
+        for offset, frame in enumerate(blend_shapes):
+            if not isinstance(frame, list) or len(frame) < FACE_ANIMATION_CHANNELS:
+                continue
+            values = [max(0, min(FACE_ANIMATION_SCALE, round(float(v) * FACE_ANIMATION_SCALE)))
+                      for v in frame[:FACE_ANIMATION_CHANNELS]]
+            index = start + offset
+            if index < len(frames):
+                frames[index] = values
+            else:
+                frames.append(values)
+    if len(frames) < 2:
+        return None
+    return {"fps": 60, "scale": FACE_ANIMATION_SCALE, "layout": "arkit55-azure", "frames": frames}
+
+
+def _azure_sdk_speak_bytes(text: str, voice_name: str):
     import azure.cognitiveservices.speech as speechsdk
 
     key = os.environ.get("AZURE_SPEECH_KEY", "").strip()
@@ -304,8 +345,17 @@ def _azure_sdk_speak_bytes(text: str, voice_name: str) -> Tuple[bytes, list[dict
     synthesizer = speechsdk.SpeechSynthesizer(speech_config=speech_config, audio_config=None)
 
     mouth_cues = []
+    animation_chunks: list[tuple[int, list]] = []
 
     def on_viseme(evt):
+        animation = getattr(evt, "animation", "") or ""
+        if animation:
+            try:
+                chunk = json.loads(animation)
+                animation_chunks.append((int(chunk.get("FrameIndex", 0)), chunk.get("BlendShapes") or []))
+            except (ValueError, TypeError, AttributeError):
+                pass
+            return
         offset_seconds = evt.audio_offset / 10000000.0
         mouth_cues.append({
             "start": offset_seconds,
@@ -314,7 +364,7 @@ def _azure_sdk_speak_bytes(text: str, voice_name: str) -> Tuple[bytes, list[dict
 
     synthesizer.viseme_received.connect(on_viseme)
 
-    result = synthesizer.speak_text_async(text).get()
+    result = synthesizer.speak_ssml_async(_speech_ssml(text, voice_name)).get()
 
     if result.reason == speechsdk.ResultReason.Canceled:
         cancellation_details = result.cancellation_details
@@ -337,7 +387,7 @@ def _azure_sdk_speak_bytes(text: str, voice_name: str) -> Tuple[bytes, list[dict
         else:
             mouth_cues[i]["end"] = max(mouth_cues[i]["start"] + 0.05, audio_duration)
 
-    return audio_bytes, mouth_cues
+    return audio_bytes, mouth_cues, _collect_face_frames(animation_chunks)
 
 
 def _azure_speak_bytes(text, voice_name):
@@ -365,7 +415,8 @@ def _azure_speak_bytes(text, voice_name):
         audio = base64.b64decode(payload["audio_base64"], validate=True)
         if not audio or not isinstance(payload.get("mouth_cues"), list):
             raise RuntimeError("Speech synthesis returned empty or invalid audio.")
-        return audio, payload["mouth_cues"]
+        face = payload.get("face_animation")
+        return audio, payload["mouth_cues"], face if isinstance(face, dict) else None
     finally:
         SPEECH_SLOTS.release()
 
@@ -380,7 +431,7 @@ def _speak_response_payload(reply: str, avatar: str, session_id: str, extra: Opt
     voice = os.environ.get("AZURE_VOICE_FEMALE" if avatar_key == "female" else "AZURE_VOICE_MALE", "").strip()
     if not voice:
         voice = "en-US-JennyNeural" if avatar_key == "female" else "en-US-BrianNeural"
-    audio_bytes, mouth_cues = _azure_speak_bytes(reply, voice)
+    audio_bytes, mouth_cues, *face = _azure_speak_bytes(reply, voice)
     mime = "audio/wav"
 
     payload = {
@@ -388,6 +439,7 @@ def _speak_response_payload(reply: str, avatar: str, session_id: str, extra: Opt
         "audio_base64": base64.b64encode(audio_bytes).decode("ascii"),
         "audio_mime": mime,
         "mouth_cues": mouth_cues,
+        "face_animation": face[0] if face else None,
         "session_id": session_id,
     }
     if extra:
@@ -911,9 +963,10 @@ def _result_payload(session_id, message_id, synthesize=False):
         AUDIO_BUSY.add(key)
     try:
         if voice:
-            audio_bytes, cues = _azure_speak_bytes(response["reply"], voice)
+            audio_bytes, cues, *face = _azure_speak_bytes(response["reply"], voice)
             audio = {"audio_base64": base64.b64encode(audio_bytes).decode("ascii"),
-                     "audio_mime": "audio/wav", "mouth_cues": cues}
+                     "audio_mime": "audio/wav", "mouth_cues": cues,
+                     "face_animation": face[0] if face else None}
         else:
             audio = _speak_response_payload(response["reply"], avatar, session_id)
         with AUDIO_LOCK:

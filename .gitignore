@@ -8,3 +8,4 @@ practice_rounds_log.csv
 __pycache__/
 *.pyc
 .playwright-cli/
+finalAnim/output/review/

@@ -54,13 +54,43 @@ the participant reply routes.
 3. Chat by text or browser speech recognition and choose Split or Steal.
 4. In AI/Unknown routes, OpenAI generates responses and game choices.
 5. In Human mode, the operator answers from the confederate interface.
-6. Azure returns 24-kHz WAV audio and timed visemes that drive lip sync.
+6. Azure returns 24-kHz WAV audio, timed visemes, and a 60-fps facial animation
+   track (55 ARKit blend shapes) that drives the mouth, jaw, cheeks, and brows.
 
 The operator interface can assign Human, AI, or Unknown routes and monitor recent
 activity and transcripts across all routes. Both `/confederate` and
 `/confederate.html` redirect to `/?mode=confederate`. The operator can change a
 route once the current interaction has been presented and acknowledged.
 Generated session data is stored under `participant_logs/`, which is ignored by Git.
+
+## Avatar face and speech animation
+
+Speech is synthesized from SSML with `<mstts:viseme type="FacialExpression"/>`, so
+every reply carries `face_animation` (`fps` 60, integer values scaled by 1000, 55
+channels in Azure's ARKit order) next to the older `mouth_cues`. The browser plays
+the track against the audio clock (output latency compensated, mouth leads by
+35 ms). Replies without a track fall back to the viseme-cue lip sync.
+
+- Female (Avaturn): ARKit names map one-to-one. A small dark mouth-cavity shell is
+  added behind the teeth because the head mesh has no inner mouth.
+- Male (Character Creator 4): ARKit channels map to CC4 shape keys
+  (`CC4_FACE_MAP`), and `jawOpen` also rotates `CC_Base_JawRoot`, because the CC4
+  `Jaw_Open` shape is only a skin corrective; the bone carries teeth and tongue.
+- Per-rig strength multipliers live in `AVATAR_FACE_GAIN`. Eye channels are
+  ignored; blinks, saccades, and gaze stay procedural.
+- Both avatars are framed from the eyes with the same physical shot, and the eyes
+  hold contact with the participant while speech-linked head motion plays.
+- The face track is sent to the browser and kept in the in-memory audio cache
+  only; it is never written to participant logs.
+
+Developer inspection: open `/?serialMarkers=off&avatarDebug=1` and use
+`window.avatarDebug` (`speak(text)`, `faceCam()`, `poseAt(seconds)`, `set({...})`,
+`freeze`). These hooks only exist with that query flag.
+
+Voices: any Azure neural voice works, including HD voices such as
+`en-US-Brian:DragonHDLatestNeural` and `en-US-Jenny:DragonHDLatestNeural`
+(more natural prosody, about 1.5-2 s slower to synthesize). Set them with
+`AZURE_VOICE_MALE` / `AZURE_VOICE_FEMALE`; the voice is recorded per round.
 
 ## Recovery and persistence
 
@@ -157,7 +187,7 @@ Current limitations:
 ## Regression checks
 
 ```bash
-.venv/bin/python -m unittest -v test_game_state.py test_recovery.py test_backend_edges.py test_ai_moves.py test_platform_lock.py test_windows_startup.py
+.venv/bin/python -m unittest -v test_game_state.py test_recovery.py test_backend_edges.py test_ai_moves.py test_platform_lock.py test_windows_startup.py test_face_animation.py
 node --input-type=module --check < main.js
 ```
 

@@ -2,6 +2,7 @@ import { SerialMarkers } from "/serial-markers.mjs";
 import * as THREE from "three";
 import { DRACOLoader } from "three/addons/loaders/DRACOLoader.js";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 
 const AVATARS = {
   male: { label: "Male", url: "/avatar-male.glb" },
@@ -97,6 +98,14 @@ renderer.toneMappingExposure = 1.05;
 
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0xe8edf3);
+// Soft studio reflections. The material tuning in applyAvatarStyling sets
+// envMapIntensity per surface; without an environment those values did nothing
+// (flat skin, no catchlights in the eyes).
+{
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  scene.environment = pmrem.fromScene(new RoomEnvironment(renderer), 0.04).texture;
+  pmrem.dispose();
+}
 
 const camera = new THREE.PerspectiveCamera(
   38,
@@ -190,6 +199,70 @@ const FEMALE_AVATURN_VISEMES = {
 const FEMALE_AVATURN_MOUTH_TARGETS = new Set(
   Object.values(FEMALE_AVATURN_VISEMES).flatMap((targets) => Object.keys(targets))
 );
+
+// Azure "FacialExpression" viseme output: 55 values per 60-fps frame, in this order.
+const AZURE_FACE_CHANNELS = [
+  "eyeBlinkLeft", "eyeLookDownLeft", "eyeLookInLeft", "eyeLookOutLeft", "eyeLookUpLeft",
+  "eyeSquintLeft", "eyeWideLeft", "eyeBlinkRight", "eyeLookDownRight", "eyeLookInRight",
+  "eyeLookOutRight", "eyeLookUpRight", "eyeSquintRight", "eyeWideRight", "jawForward",
+  "jawLeft", "jawRight", "jawOpen", "mouthClose", "mouthFunnel", "mouthPucker", "mouthLeft",
+  "mouthRight", "mouthSmileLeft", "mouthSmileRight", "mouthFrownLeft", "mouthFrownRight",
+  "mouthDimpleLeft", "mouthDimpleRight", "mouthStretchLeft", "mouthStretchRight",
+  "mouthRollLower", "mouthRollUpper", "mouthShrugLower", "mouthShrugUpper", "mouthPressLeft",
+  "mouthPressRight", "mouthLowerDownLeft", "mouthLowerDownRight", "mouthUpperUpLeft",
+  "mouthUpperUpRight", "browDownLeft", "browDownRight", "browInnerUp", "browOuterUpLeft",
+  "browOuterUpRight", "cheekPuff", "cheekSquintLeft", "cheekSquintRight", "noseSneerLeft",
+  "noseSneerRight", "tongueOut", "headRoll", "leftEyeRoll", "rightEyeRoll",
+];
+const FACE_ANIMATION_FPS = 60;
+// Eyes stay on the procedural blink/gaze system; head rotation channels are ignored.
+const FACE_CHANNEL_GAIN = {
+  jawOpen: 1.12, mouthClose: 1, mouthFunnel: 1.1, mouthPucker: 1.1,
+  mouthLowerDownLeft: 1.1, mouthLowerDownRight: 1.1, mouthUpperUpLeft: 1.05, mouthUpperUpRight: 1.05,
+  mouthStretchLeft: 1, mouthStretchRight: 1, mouthRollLower: 1, mouthRollUpper: 1,
+  mouthShrugLower: 0.9, mouthShrugUpper: 0.9, mouthPressLeft: 1, mouthPressRight: 1,
+  mouthSmileLeft: 0.8, mouthSmileRight: 0.8, mouthFrownLeft: 0.7, mouthFrownRight: 0.7,
+  mouthDimpleLeft: 0.8, mouthDimpleRight: 0.8, mouthLeft: 0.8, mouthRight: 0.8,
+  jawForward: 0.6, jawLeft: 0.6, jawRight: 0.6, cheekPuff: 0.6,
+  cheekSquintLeft: 0.6, cheekSquintRight: 0.6, noseSneerLeft: 0.5, noseSneerRight: 0.5,
+  tongueOut: 0.8, browDownLeft: 0.5, browDownRight: 0.5, browInnerUp: 0.6,
+  browOuterUpLeft: 0.55, browOuterUpRight: 0.55,
+};
+// Per-rig multipliers on top of FACE_CHANNEL_GAIN, tuned from close-up renders:
+// Avaturn's jaw/pucker shapes are much stronger than CC4's; CC4's upper lip
+// rarely clears the upper teeth without help.
+const AVATAR_FACE_GAIN = {
+  male: { mouthUpperUpLeft: 1.35, mouthUpperUpRight: 1.35, mouthPucker: 0.88, mouthFunnel: 0.88 },
+  female: {
+    jawOpen: 0.7, mouthClose: 0.65, mouthLowerDownLeft: 0.8, mouthLowerDownRight: 0.8,
+    mouthPucker: 0.72, mouthFunnel: 0.82,
+  },
+};
+// Character Creator 4 (male) shape keys for each ARKit channel.
+const CC4_FACE_MAP = {
+  browDownLeft: ["Brow_Drop_L"], browDownRight: ["Brow_Drop_R"],
+  browInnerUp: ["Brow_Raise_Inner_L", "Brow_Raise_Inner_R"],
+  browOuterUpLeft: ["Brow_Raise_Outer_L"], browOuterUpRight: ["Brow_Raise_Outer_R"],
+  cheekPuff: ["Cheek_Puff_L", "Cheek_Puff_R"],
+  cheekSquintLeft: ["Cheek_Raise_L"], cheekSquintRight: ["Cheek_Raise_R"],
+  noseSneerLeft: ["Nose_Sneer_L"], noseSneerRight: ["Nose_Sneer_R"],
+  jawOpen: ["Jaw_Open"], jawForward: ["Jaw_Forward"], jawLeft: ["Jaw_L"], jawRight: ["Jaw_R"],
+  mouthClose: ["Mouth_Close"],
+  mouthFunnel: ["Mouth_Funnel_Up_L", "Mouth_Funnel_Up_R", "Mouth_Funnel_Down_L", "Mouth_Funnel_Down_R"],
+  mouthPucker: ["Mouth_Pucker_Up_L", "Mouth_Pucker_Up_R", "Mouth_Pucker_Down_L", "Mouth_Pucker_Down_R"],
+  mouthLeft: ["Mouth_L"], mouthRight: ["Mouth_R"],
+  mouthSmileLeft: ["Mouth_Smile_L"], mouthSmileRight: ["Mouth_Smile_R"],
+  mouthFrownLeft: ["Mouth_Frown_L"], mouthFrownRight: ["Mouth_Frown_R"],
+  mouthDimpleLeft: ["Mouth_Dimple_L"], mouthDimpleRight: ["Mouth_Dimple_R"],
+  mouthStretchLeft: ["Mouth_Stretch_L"], mouthStretchRight: ["Mouth_Stretch_R"],
+  mouthRollLower: ["Mouth_Roll_In_Lower_L", "Mouth_Roll_In_Lower_R"],
+  mouthRollUpper: ["Mouth_Roll_In_Upper_L", "Mouth_Roll_In_Upper_R"],
+  mouthShrugLower: ["Mouth_Shrug_Lower"], mouthShrugUpper: ["Mouth_Shrug_Upper"],
+  mouthPressLeft: ["Mouth_Press_L"], mouthPressRight: ["Mouth_Press_R"],
+  mouthLowerDownLeft: ["Mouth_Down_Lower_L"], mouthLowerDownRight: ["Mouth_Down_Lower_R"],
+  mouthUpperUpLeft: ["Mouth_Up_Upper_L"], mouthUpperUpRight: ["Mouth_Up_Upper_R"],
+  tongueOut: ["Tongue_Out"],
+};
 
 function setStatus(msg) {
   statusEl.textContent = msg;
@@ -1296,6 +1369,171 @@ function resetLipSync() {
   setLipSyncInfluence(0, 1);
 }
 
+// ---------------------------------------------------------------------------
+// Speech-driven face animation (Azure FacialExpression blend shapes, 60 fps).
+// Falls back to the viseme-cue lip sync above when a reply has no frames.
+// ---------------------------------------------------------------------------
+let faceAnimation = null;
+let faceDriverParts = [];
+let faceDriverActive = false;
+let avatarDebugFreeze = false;
+let avatarDebugCameraLocked = false;
+let avatarDebugLegacyLipSync = false;
+const faceDriverWeights = new Float32Array(AZURE_FACE_CHANNELS.length);
+const faceTargetWeights = new Float32Array(AZURE_FACE_CHANNELS.length);
+const FACE_CHANNEL_INDEX = Object.fromEntries(AZURE_FACE_CHANNELS.map((name, index) => [name, index]));
+const JAW_OPEN_CHANNEL = FACE_CHANNEL_INDEX.jawOpen;
+const MOUTH_CLOSE_CHANNEL = FACE_CHANNEL_INDEX.mouthClose;
+// Seconds the mouth leads the decoded audio clock (lip movement slightly before
+// sound reads as natural; lagging reads as dubbed).
+const FACE_ANIMATION_LEAD = 0.035;
+// CC4 jaw: the Jaw_Open shape key is only a skin corrective, so the jaw bone must
+// rotate too (it carries the lower teeth and tongue). Local +Z opens this rig.
+const CC4_JAW_BONE = "CC_Base_JawRoot";
+const CC4_JAW_OPEN_AXIS = new THREE.Vector3(0, 0, 1);
+const CC4_JAW_MAX_ANGLE = 0.3;
+let faceJawBone = null;
+let faceJawRest = null;
+let faceJawGain = 1;
+const faceJawQuat = new THREE.Quaternion();
+
+function detectFaceDriverTargets(model) {
+  faceDriverParts = [];
+  faceDriverWeights.fill(0);
+  faceDriverActive = false;
+  faceJawBone = currentAvatarKey === "male" ? model.getObjectByName(CC4_JAW_BONE) || null : null;
+  faceJawRest = faceJawBone ? faceJawBone.quaternion.clone() : null;
+  const morphNamesFor = (channel) =>
+    currentAvatarKey === "male" ? CC4_FACE_MAP[channel] || [] : [channel];
+  const rigGain = AVATAR_FACE_GAIN[currentAvatarKey] || {};
+  const gainFor = (channel) => FACE_CHANNEL_GAIN[channel] * (rigGain[channel] ?? 1);
+  faceJawGain = gainFor("jawOpen");
+  model.traverse((node) => {
+    if (!node.isMesh || !node.morphTargetDictionary || !node.morphTargetInfluences) return;
+    for (const channel of Object.keys(FACE_CHANNEL_GAIN)) {
+      const gain = gainFor(channel);
+      for (const morphName of morphNamesFor(channel)) {
+        const index = node.morphTargetDictionary[morphName];
+        if (typeof index !== "number") continue;
+        faceDriverParts.push({
+          mesh: node,
+          index,
+          baseValue: node.morphTargetInfluences[index] ?? 0,
+          channel: FACE_CHANNEL_INDEX[channel],
+          gain,
+        });
+      }
+    }
+  });
+  const channels = new Set(faceDriverParts.map((part) => AZURE_FACE_CHANNELS[part.channel]));
+  console.info(
+    `Face driver: ${faceDriverParts.length} morph bindings across ${channels.size}/${Object.keys(FACE_CHANNEL_GAIN).length} channels`
+  );
+}
+
+// The Avaturn head has no inner-mouth geometry, so an open jaw showed the scene
+// through the head. A small back-faced shell behind the teeth gives a dark cavity.
+// It sits inside the skull and only shows through the lips.
+function addMouthCavity(model) {
+  if (currentAvatarKey !== "female") return;
+  const teeth = model.getObjectByName("Teeth_Mesh");
+  const head = model.getObjectByName("Head");
+  if (!teeth || !head || model.getObjectByName("MouthCavity")) return;
+  model.updateMatrixWorld(true);
+  const box = new THREE.Box3().setFromObject(teeth, true);
+  if (box.isEmpty()) return;
+  const size = box.getSize(new THREE.Vector3());
+  const center = box.getCenter(new THREE.Vector3());
+  const cavity = new THREE.Mesh(
+    new THREE.SphereGeometry(1, 32, 20),
+    new THREE.MeshStandardMaterial({ color: 0x3a1216, roughness: 0.95, metalness: 0, side: THREE.BackSide })
+  );
+  cavity.name = "MouthCavity";
+  cavity.position.set(center.x, center.y - size.y * 0.08, center.z - size.z * 0.2);
+  cavity.scale.set(size.x * 0.46, size.y * 0.42, size.z * 0.5);
+  head.attach(cavity);
+}
+
+function normalizeFaceAnimation(raw) {
+  if (!raw || !Array.isArray(raw.frames) || raw.frames.length < 2) return null;
+  const width = AZURE_FACE_CHANNELS.length;
+  const scale = Number(raw.scale) > 0 ? 1 / Number(raw.scale) : 1;
+  const frames = raw.frames.filter((frame) => Array.isArray(frame) && frame.length >= width);
+  if (frames.length < 2) return null;
+  return { fps: Number(raw.fps) || FACE_ANIMATION_FPS, frames, scale };
+}
+
+function getFaceAnimationTime() {
+  if (!currentReplyAudio) return 0;
+  const outputLatency = audioCtx ? (audioCtx.outputLatency || audioCtx.baseLatency || 0) : 0;
+  return Math.max(0, (currentReplyAudio.currentTime || 0) - Math.min(outputLatency, 0.2) + FACE_ANIMATION_LEAD);
+}
+
+function sampleFaceAnimation(time, out) {
+  const { frames, fps, scale } = faceAnimation;
+  const position = time * fps;
+  const i0 = Math.floor(position);
+  if (i0 >= frames.length - 1) {
+    out.fill(0);
+    return;
+  }
+  const t = position - i0;
+  const a = frames[Math.max(0, i0)];
+  const b = frames[Math.max(0, i0 + 1)];
+  for (let c = 0; c < out.length; c += 1) {
+    out[c] = (a[c] + (b[c] - a[c]) * t) * scale;
+  }
+}
+
+function updateFaceDriver(delta) {
+  if (!faceDriverParts.length) return false;
+  const playing = !!faceAnimation && !!currentReplyAudio;
+  if (playing) sampleFaceAnimation(getFaceAnimationTime(), faceTargetWeights);
+  else faceTargetWeights.fill(0);
+
+  // Frames are already smooth at 60 fps; a short filter only removes stepping on
+  // high-refresh displays. Release is slower so the mouth settles closed.
+  const k = 1 - Math.exp(-delta * (playing ? 40 : 14));
+  let peak = 0;
+  for (let c = 0; c < faceDriverWeights.length; c += 1) {
+    faceDriverWeights[c] += (faceTargetWeights[c] - faceDriverWeights[c]) * k;
+    peak = Math.max(peak, faceDriverWeights[c]);
+  }
+
+  if (!playing && peak < 0.002) {
+    if (!faceDriverActive) return false;
+    faceDriverWeights.fill(0);
+    faceDriverActive = false;
+  } else {
+    faceDriverActive = true;
+  }
+  applyFaceDriverWeights();
+  if (lipSyncDebug.active) {
+    const jaw = faceDriverWeights[JAW_OPEN_CHANNEL] * faceJawGain;
+    trackLipSyncDebug(jaw, jaw);
+    lipSyncDebug.maxJaw = Math.max(lipSyncDebug.maxJaw, jaw);
+  }
+  return faceDriverActive;
+}
+
+function applyFaceDriverWeights() {
+  // mouthClose only counteracts an open jaw; above it the lip corners tear.
+  const jawAmount = faceDriverWeights[JAW_OPEN_CHANNEL] * faceJawGain;
+  for (const part of faceDriverParts) {
+    if (!part.mesh.morphTargetInfluences) continue;
+    let amount = faceDriverWeights[part.channel] * part.gain;
+    if (part.channel === MOUTH_CLOSE_CHANNEL) amount = Math.min(amount, jawAmount);
+    part.mesh.morphTargetInfluences[part.index] = THREE.MathUtils.clamp(part.baseValue + amount, 0, 1);
+  }
+  if (faceJawBone && faceJawRest) {
+    const open = THREE.MathUtils.clamp(
+      faceDriverWeights[JAW_OPEN_CHANNEL] * faceJawGain, 0, 1
+    );
+    faceJawQuat.setFromAxisAngle(CC4_JAW_OPEN_AXIS, open * CC4_JAW_MAX_ANGLE);
+    faceJawBone.quaternion.copy(faceJawRest).multiply(faceJawQuat);
+  }
+}
+
 function setBlink(strength) {
   const s = Math.max(0, Math.min(1, strength));
   const leftStrength = THREE.MathUtils.clamp(s + blinkLeadSide * BLINK_WINK_AMOUNT * s, 0, 1);
@@ -1713,9 +1951,29 @@ function getPortraitTarget(root, box, size) {
   return target;
 }
 
+// Same physical shot for both avatars: camera distance is measured from the eyes
+// with fixed bust dimensions (the values the male framing has always produced),
+// instead of each model's bounding box, which made the female ~11% smaller.
+const FRAME_BUST_HEIGHT = 0.34;
+const FRAME_SHOULDER_WIDTH = 0.35;
+const FRAME_EYE_DEPTH_OFFSET = 0.485;
+const FRAME_CAMERA_LIFT = 0.067;
+
 function frameBust(root) {
   if (!root) return;
   root.updateMatrixWorld(true);
+  if (poseRig?.eyeL && poseRig?.eyeR) {
+    const eyes = poseRig.eyeL.getWorldPosition(new THREE.Vector3())
+      .add(poseRig.eyeR.getWorldPosition(new THREE.Vector3()))
+      .multiplyScalar(0.5);
+    const halfFov = THREE.MathUtils.degToRad(camera.fov * 0.5);
+    const distHeight = (FRAME_BUST_HEIGHT * 0.5) / Math.tan(halfFov);
+    const distWidth = (FRAME_SHOULDER_WIDTH * 0.5) / (Math.tan(halfFov) * Math.max(camera.aspect, 0.7));
+    const distance = Math.max(distHeight, distWidth) * 0.8 + FRAME_EYE_DEPTH_OFFSET;
+    camera.position.set(eyes.x, eyes.y + FRAME_CAMERA_LIFT, eyes.z + distance);
+    camera.lookAt(eyes.x, eyes.y - 0.003, eyes.z);
+    return;
+  }
   const box = new THREE.Box3().setFromObject(root);
   const size = box.getSize(tempVecA);
   const target = getPortraitTarget(root, box, size);
@@ -1971,6 +2229,8 @@ async function initAvatar() {
   poseRig = buildPoseRig(model);
   capturePoseRest(poseRig);
   detectLipSyncTargets(model);
+  detectFaceDriverTargets(model);
+  addMouthCavity(model);
   detectBlinkTargets(model);
   frameBust(model);
   resetLipSync();
@@ -2011,7 +2271,7 @@ window.addEventListener("resize", () => {
   camera.aspect = width / height;
   camera.updateProjectionMatrix();
   renderer.setSize(width, height, false);
-  frameBust(avatarRoot);
+  if (!avatarDebugCameraLocked) frameBust(avatarRoot);
 });
 
 let mouthSmoothed = 0;
@@ -2413,6 +2673,40 @@ function confirmRules() {
   if (participantId) setParticipantActive(participantId);
 }
 
+// Small gaze shifts (saccades) so the eyes never look painted on; while the
+// avatar speaks they stay near eye contact with the participant (the camera).
+const gaze = { yaw: 0, pitch: 0, targetYaw: 0, targetPitch: 0, timer: 0.8 };
+// Speech-linked head motion: a slight dip on stressed syllables plus slow sway.
+const speechMotion = { envelope: 0, mean: 0, nod: 0, blend: 0 };
+
+function updateGaze(delta, speaking) {
+  gaze.timer -= delta;
+  if (gaze.timer <= 0) {
+    const amplitude = speaking ? 0.02 : 0.045;
+    const returnToContact = Math.random() < (speaking ? 0.55 : 0.35);
+    const scale = returnToContact ? 0.15 : 1;
+    gaze.targetYaw = randomInRange(-amplitude, amplitude) * scale;
+    gaze.targetPitch = randomInRange(-amplitude * 0.6, amplitude * 0.45) * scale;
+    gaze.timer = speaking ? randomInRange(0.5, 1.6) : randomInRange(0.8, 2.8);
+  }
+  // Saccades are fast (~40 ms), not drifts.
+  const k = 1 - Math.exp(-delta * 38);
+  gaze.yaw += (gaze.targetYaw - gaze.yaw) * k;
+  gaze.pitch += (gaze.targetPitch - gaze.pitch) * k;
+}
+
+function updateSpeechMotion(delta) {
+  const speaking = lipDrivenByAudio ? 1 : 0;
+  speechMotion.blend += (speaking - speechMotion.blend) * (1 - Math.exp(-delta * 3));
+  const jaw = faceDriverActive ? faceDriverWeights[JAW_OPEN_CHANNEL] : mouthSmoothed;
+  const brow = faceDriverActive ? faceDriverWeights[FACE_CHANNEL_INDEX.browInnerUp] : 0;
+  speechMotion.envelope += (jaw - speechMotion.envelope) * (1 - Math.exp(-delta * 9));
+  speechMotion.mean += (jaw - speechMotion.mean) * (1 - Math.exp(-delta * 1.4));
+  const emphasis = Math.max(0, speechMotion.envelope - speechMotion.mean);
+  const nodTarget = (emphasis * 0.1 - brow * 0.025) * speechMotion.blend;
+  speechMotion.nod += (nodTarget - speechMotion.nod) * (1 - Math.exp(-delta * 6));
+}
+
 function updatePose(delta) {
   if (!poseRig) return;
 
@@ -2430,9 +2724,21 @@ function updatePose(delta) {
   const idleRoll = Math.sin(idleTime * 0.22 + 1.2) * 0.025 * ambientBlend;
   const breath = Math.sin(idleTime * 1.7) * 0.015;
 
-  const lookYaw = THREE.MathUtils.lerp(idleYaw, 0, talkFocus);
-  const lookPitch = THREE.MathUtils.lerp(idlePitch, -0.035, talkFocus);
-  const lookRoll = THREE.MathUtils.lerp(idleRoll, 0, talkFocus);
+  updateGaze(delta, lipDrivenByAudio);
+  updateSpeechMotion(delta);
+  const talkSwayYaw =
+    (Math.sin(idleTime * 0.83) * 0.014 + Math.sin(idleTime * 1.61 + 1.3) * 0.006) * speechMotion.blend;
+  const talkSwayRoll = Math.sin(idleTime * 0.67 + 0.4) * 0.01 * speechMotion.blend;
+  const lookYaw = THREE.MathUtils.lerp(idleYaw, 0, talkFocus) + talkSwayYaw;
+  const lookPitch = THREE.MathUtils.lerp(idlePitch, -0.035, talkFocus) + speechMotion.nod;
+  const lookRoll = THREE.MathUtils.lerp(idleRoll, 0, talkFocus) + talkSwayRoll;
+  // Idle: eyes lead the head's glances a little (same sign = same direction in
+  // both rigs, measured). Talking: eyes counter-rotate against the speech head
+  // motion (chain gain ~1.0 yaw / 0.94 pitch) so eye contact holds.
+  const eyeYaw =
+    THREE.MathUtils.lerp(lookYaw * 0.42, -talkSwayYaw * 1.0, talkFocus) + gaze.yaw;
+  const eyePitch =
+    THREE.MathUtils.lerp(lookPitch * 0.28, -speechMotion.nod * 0.9, talkFocus) + gaze.pitch;
 
   applyLocalEulerOffset(
     poseRig.spineLower,
@@ -2464,8 +2770,14 @@ function updatePose(delta) {
     lookYaw * 0.5,
     lookRoll * 0.12
   );
-  applyLocalEulerOffset(poseRig.eyeL, lookPitch * 0.28, lookYaw * 0.42, 0);
-  applyLocalEulerOffset(poseRig.eyeR, lookPitch * 0.28, lookYaw * 0.42, 0);
+  // CC4 eye bones turn horizontally about local Z (local Y only spins the eyeball).
+  if (currentAvatarKey === "male") {
+    applyLocalEulerOffset(poseRig.eyeL, eyePitch, 0, eyeYaw);
+    applyLocalEulerOffset(poseRig.eyeR, eyePitch, 0, eyeYaw);
+  } else {
+    applyLocalEulerOffset(poseRig.eyeL, eyePitch, eyeYaw, 0);
+    applyLocalEulerOffset(poseRig.eyeR, eyePitch, eyeYaw, 0);
+  }
 
   if (!useAnimatedBase && currentAvatarKey === "male") {
     applyKevinFixedBodyPose(delta);
@@ -2507,10 +2819,17 @@ function updatePose(delta) {
 
 function tick() {
   requestAnimationFrame(tick);
-  const delta = clock.getDelta();
+  const delta = Math.min(clock.getDelta(), 0.1);
+  if (avatarDebugFreeze) {
+    renderer.render(scene, camera);
+    return;
+  }
   mixer?.update(delta);
 
-  if (lipDrivenByAudio && analyser && hasLipSyncTargets()) {
+  const faceAnimationPlaying = lipDrivenByAudio && !!faceAnimation;
+  if (faceAnimationPlaying) {
+    // Speech frames drive the face; viseme lip sync stays at rest (reset on playback start).
+  } else if (lipDrivenByAudio && analyser && hasLipSyncTargets()) {
     if (visemeCues.length > 0) {
       mouthSmoothed = computeVisemeLipSyncTarget(delta);
     } else {
@@ -2528,6 +2847,7 @@ function tick() {
     setLipSyncInfluence(0, delta);
   }
 
+  updateFaceDriver(delta);
   updateBlink(delta);
   updatePose(delta);
   applyLowerTeethOffset();
@@ -2577,7 +2897,7 @@ function scheduleListeningRestart(delay = 350) {
   }, delay);
 }
 
-async function playReplyAudio(base64, mime, mouthCues = []) {
+async function playReplyAudio(base64, mime, mouthCues = [], faceAnimationData = null) {
   ensureAudioGraph();
   transitionToIdle(0.18);
 
@@ -2593,6 +2913,7 @@ async function playReplyAudio(base64, mime, mouthCues = []) {
   currentReplyAudio = audio;
   visemeCues = Array.isArray(mouthCues) ? mouthCues : [];
   visemeCueIndex = 0;
+  faceAnimation = avatarDebugLegacyLipSync ? null : normalizeFaceAnimation(faceAnimationData);
   beginLipSyncDebug();
 
   const srcNode = audioCtx.createMediaElementSource(audio);
@@ -2616,6 +2937,7 @@ async function playReplyAudio(base64, mime, mouthCues = []) {
     cancelReplyAudio = null;
     visemeCues = [];
     visemeCueIndex = 0;
+    faceAnimation = null;
     resetLipSync();
     URL.revokeObjectURL(url);
     try {
@@ -2927,7 +3249,7 @@ async function completeInteraction(epoch) {
     }
     await avatarLoading;
     assertCurrentSession(epoch);
-    await playReplyAudio(data.audio_base64, data.audio_mime, data.mouth_cues);
+    await playReplyAudio(data.audio_base64, data.audio_mime, data.mouth_cues, data.face_animation);
     assertCurrentSession(epoch);
     pending.presentationDone = true;
     savePendingInteraction();
@@ -3209,6 +3531,115 @@ if (currentInteractionMode === "confederate") {
   enterConfederateMode();
 } else {
   participantInput?.focus();
+}
+
+// Developer-only inspection hooks (?avatarDebug=1). Never enabled for participants.
+if (new URLSearchParams(window.location.search).get("avatarDebug") === "1") {
+  const allMorphMeshes = () => {
+    const meshes = [];
+    avatarRoot?.traverse((node) => {
+      if (node.isMesh && node.morphTargetDictionary) meshes.push(node);
+    });
+    return meshes;
+  };
+  window.avatarDebug = {
+    THREE,
+    get root() { return avatarRoot; },
+    get camera() { return camera; },
+    get scene() { return scene; },
+    get gaze() { return gaze; },
+    get renderer() { return renderer; },
+    get freeze() { return avatarDebugFreeze; },
+    set legacyLipSync(value) { avatarDebugLegacyLipSync = !!value; },
+    set freeze(value) { avatarDebugFreeze = !!value; },
+    meshes: () => allMorphMeshes().map((m) => `${m.name}:${Object.keys(m.morphTargetDictionary).length}`),
+    morphs: (meshName) => Object.keys(avatarRoot.getObjectByName(meshName)?.morphTargetDictionary || {}),
+    set(values, meshFilter = null) {
+      for (const mesh of allMorphMeshes()) {
+        if (meshFilter && !new RegExp(meshFilter, "i").test(mesh.name)) continue;
+        for (const [name, value] of Object.entries(values)) {
+          const index = mesh.morphTargetDictionary[name];
+          if (typeof index === "number") mesh.morphTargetInfluences[index] = value;
+        }
+      }
+    },
+    clear() {
+      for (const mesh of allMorphMeshes()) mesh.morphTargetInfluences.fill(0);
+    },
+    bone(name, x = 0, y = 0, z = 0) {
+      const bone = avatarRoot.getObjectByName(name);
+      if (!bone) return null;
+      if (!bone.userData.debugRest) bone.userData.debugRest = bone.quaternion.clone();
+      bone.quaternion.copy(bone.userData.debugRest).multiply(
+        new THREE.Quaternion().setFromEuler(new THREE.Euler(x, y, z, "XYZ"))
+      );
+      return bone.name;
+    },
+    faceCam(zoom = 3.2, yOffset = -0.035) {
+      const head = poseRig?.head;
+      if (!head) return;
+      const target = new THREE.Vector3();
+      head.getWorldPosition(target);
+      target.y += yOffset;
+      target.z += 0.08;
+      camera.fov = 38 / zoom;
+      camera.updateProjectionMatrix();
+      camera.position.set(target.x, target.y + 0.01, target.z + 1.2);
+      camera.lookAt(target);
+      avatarDebugCameraLocked = true;
+    },
+    resetCam() {
+      avatarDebugCameraLocked = false;
+      camera.fov = 38;
+      camera.updateProjectionMatrix();
+      frameBust(avatarRoot);
+    },
+    async speak(text) {
+      const data = await apiJSON("/api/viseme-demo-speak", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text, avatar: currentAvatarKey }),
+      });
+      if (data.error) throw new Error(data.error);
+      window.avatarDebug.last = data;
+      return playReplyAudio(data.audio_base64, data.audio_mime, data.mouth_cues, data.face_animation);
+    },
+    poseAt(seconds, data = window.avatarDebug.last?.face_animation) {
+      const animation = normalizeFaceAnimation(data);
+      if (!animation) return null;
+      const previous = faceAnimation;
+      faceAnimation = animation;
+      sampleFaceAnimation(seconds, faceDriverWeights);
+      faceAnimation = previous;
+      applyFaceDriverWeights();
+      return Object.fromEntries(
+        AZURE_FACE_CHANNELS.map((name, i) => [name, +faceDriverWeights[i].toFixed(2)]).filter(([, v]) => v > 0.05)
+      );
+    },
+    replay(data = window.avatarDebug.last) {
+      return playReplyAudio(data.audio_base64, data.audio_mime, data.mouth_cues, data.face_animation);
+    },
+    async fetchSpeech(text) {
+      const data = await apiJSON("/api/viseme-demo-speak", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text, avatar: currentAvatarKey }),
+      });
+      window.avatarDebug.last = data;
+      return { frames: data.face_animation?.frames?.length || 0, cues: data.mouth_cues?.length || 0 };
+    },
+    state: () => ({
+      mouthSmoothed,
+      speechState: { ...speechState },
+      frames: faceAnimation?.frames?.length || 0,
+      audioTime: currentReplyAudio?.currentTime ?? null,
+      faceTime: currentReplyAudio ? getFaceAnimationTime() : null,
+      jawOpen: +faceDriverWeights[JAW_OPEN_CHANNEL].toFixed(3),
+      jawBoneAngle: faceJawBone && faceJawRest ? +(2 * Math.acos(Math.min(1, Math.abs(faceJawRest.dot(faceJawBone.quaternion))))).toFixed(3) : null,
+      outputLatency: audioCtx?.outputLatency ?? null,
+    }),
+  };
+  console.info("[finalAnim] avatarDebug hooks enabled");
 }
 
 avatarLoading = initAvatar();
